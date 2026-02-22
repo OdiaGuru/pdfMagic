@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fixed PDF Editor</title>
+    <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+    
+    <style>
+        :root { --primary: #2563eb; --danger: #ef4444; --bg: #f8fafc; }
+        body { font-family: 'Inter', sans-serif; background: var(--bg); margin: 0; display: flex; flex-direction: column; height: 100vh; color: #1e293b; }
+        .nav { background: white; padding: 1rem; border-bottom: 1px solid #e2e8f0; display: flex; justify-content: space-between; align-items: center; }
+        .nav-group { display: flex; gap: 10px; }
+        #page-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 20px; padding: 20px; overflow-y: auto; flex-grow: 1; }
+        .page-card { background: white; border-radius: 10px; padding: 10px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); position: relative; cursor: grab; }
+        .page-card canvas { width: 100%; height: auto; border-radius: 4px; border: 1px solid #eee; }
+        .remove-btn { position: absolute; top: -5px; right: -5px; background: var(--danger); color: white; border: none; border-radius: 50%; width: 25px; height: 25px; cursor: pointer; font-weight: bold; z-index: 10; }
+        .label { font-size: 11px; color: #64748b; margin-top: 5px; display: block; overflow: hidden; text-overflow: ellipsis; }
+        .btn { padding: 8px 16px; border-radius: 6px; border: 1px solid transparent; font-weight: 600; cursor: pointer; }
+        .btn-primary { background: var(--primary); color: white; }
+        .btn-secondary { background: #e2e8f0; color: #475569; }
+    </style>
+</head>
+<body>
+
+<div class="nav">
+    <div class="nav-group">
+        <button class="btn btn-primary" onclick="document.getElementById('file-input').click()">+ Add PDF</button>
+        <button class="btn btn-secondary" onclick="addBlankPage()">+ Blank Page</button>
+        <input type="file" id="file-input" hidden accept="application/pdf" multiple onchange="handleFiles(this.files)">
+    </div>
+    <div class="nav-group">
+        <button id="download-btn" class="btn btn-primary" onclick="exportPDF()" disabled>Download Export</button>
+    </div>
+</div>
+
+<div id="page-grid"></div>
+
+<script>
+    const { PDFDocument } = PDFLib;
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.worker.min.js';
+
+    const grid = document.getElementById('page-grid');
+    const downloadBtn = document.getElementById('download-btn');
+    let fileRegistry = {}; 
+
+    new Sortable(grid, { animation: 150 });
+
+    async function handleFiles(files) {
+        for (const file of files) {
+            const buffer = await file.arrayBuffer();
+            const fId = 'f_' + Math.random().toString(36).substr(2, 9);
+            
+            // FIX: We store a sliced copy to prevent "Detached Buffer" errors
+            fileRegistry[fId] = buffer;
+
+            // Use a separate copy for PDF.js previewing
+            const previewBuffer = buffer.slice(0);
+            const pdfDoc = await pdfjsLib.getDocument({data: previewBuffer}).promise;
+            
+            for (let i = 1; i <= pdfDoc.numPages; i++) {
+                const page = await pdfDoc.getPage(i);
+                const viewport = page.getViewport({scale: 0.3});
+                const canvas = document.createElement('canvas');
+                const context = canvas.getContext('2d');
+                canvas.height = viewport.height;
+                canvas.width = viewport.width;
+                await page.render({canvasContext: context, viewport: viewport}).promise;
+
+                const card = document.createElement('div');
+                card.className = 'page-card';
+                card.dataset.fileId = fId;
+                card.dataset.pageIdx = i - 1; 
+                card.innerHTML = `
+                    <button class="remove-btn" onclick="this.parentElement.remove(); checkEmpty();">×</button>
+                    <span class="label">${file.name} (p${i})</span>
+                `;
+                card.prepend(canvas);
+                grid.appendChild(card);
+            }
+        }
+        downloadBtn.disabled = false;
+    }
+
+    function addBlankPage() {
+        const card = document.createElement('div');
+        card.className = 'page-card';
+        card.dataset.type = 'blank';
+        card.innerHTML = `
+            <button class="remove-btn" onclick="this.parentElement.remove(); checkEmpty();">×</button>
+            <div style="height:150px; background:#fff; border:1px dashed #ccc; display:flex; align-items:center; justify-content:center; color:#999">Blank Page</div>
+            <span class="label">Empty A4</span>
+        `;
+        grid.appendChild(card);
+        downloadBtn.disabled = false;
+    }
+
+    function checkEmpty() {
+        if (grid.children.length === 0) downloadBtn.disabled = true;
+    }
+
+    async function exportPDF() {
+        downloadBtn.innerText = "Exporting...";
+        downloadBtn.disabled = true;
+
+        try {
+            const mergedPdf = await PDFDocument.create();
+            const cards = Array.from(grid.querySelectorAll('.page-card'));
+            const docCache = {};
+
+            for (const card of cards) {
+                if (card.dataset.type === 'blank') {
+                    mergedPdf.addPage([595, 842]); // Standard A4
+                } else {
+                    const fId = card.dataset.fileId;
+                    const pIdx = parseInt(card.dataset.pageIdx);
+
+                    if (!docCache[fId]) {
+                        // FIX: Always use .slice(0) when loading into PDF-Lib 
+                        // to ensure the original registry buffer stays intact
+                        const cleanBuffer = fileRegistry[fId].slice(0);
+                        docCache[fId] = await PDFDocument.load(cleanBuffer);
+                    }
+
+                    const [copiedPage] = await mergedPdf.copyPages(docCache[fId], [pIdx]);
+                    mergedPdf.addPage(copiedPage);
+                }
+            }
+
+            const pdfBytes = await mergedPdf.save();
+            const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = "reordered_document.pdf";
+            a.click();
+            URL.revokeObjectURL(url);
+        } catch (err) {
+            console.error(err);
+            alert("Error during export: " + err.message);
+        } finally {
+            downloadBtn.innerText = "Download Export";
+            downloadBtn.disabled = false;
+        }
+    }
+</script>
+</body>
+</html>
